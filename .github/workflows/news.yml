@@ -1,0 +1,179 @@
+name: 4GMO - Update news and publish SEO guides
+'on':
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: 4gmo-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/configure-pages@v5
+      - name: Stage the website
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/4gmo-site"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/4gmo-site"
+          rm -rf "$RUNNER_TEMP/4gmo-site/.github"
+          test -f "$RUNNER_TEMP/4gmo-site/index.html"
+      - name: Generate indexable pages, sitemap and recent headlines
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import concurrent.futures as cf
+          import datetime as dt
+          import email.utils
+          import html
+          import json
+          import os
+          import re
+          import urllib.parse
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          
+          output = Path(os.environ["RUNNER_TEMP"]) / "4gmo-site"
+          root_file = output / "index.html"
+          page = root_file.read_text(encoding="utf-8")
+          css = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
+          guide = re.compile(r'<article class="guide-card" id="guide-([a-z0-9-]+)" data-guide="\1"><h3>(.*?)</h3><p class="guide-summary">(.*?)</p><details><summary>Read the guide</summary><div class="guide-body">(.*?)</div></details></article>', re.S)
+          urls = ["https://4gmo.com/"]
+          def publish_guide(match):
+              slug,title,description,body = match.groups()
+              canonical = "https://4gmo.com/guides/"+slug+"/"
+              title_meta = html.escape(html.unescape(title), quote=True)
+              description_meta = html.escape(html.unescape(description), quote=True)
+              folder = output / "guides" / slug
+              folder.mkdir(parents=True, exist_ok=True)
+              document = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title_meta} | 4GMO.com</title><meta name="description" content="{description_meta}"><meta name="robots" content="index,follow"><link rel="canonical" href="{canonical}"><meta property="og:type" content="article"><meta property="og:title" content="{title_meta}"><meta property="og:description" content="{description_meta}"><meta property="og:url" content="{canonical}"><style>{css}</style></head><body><header class="masthead"><div class="wrap nav-wrap"><a class="logo" href="../../">4GMO<span>.com</span></a><a class="btn outline" href="../../#guides">All guides</a></div></header><main class="guide-page"><div class="eyebrow">Agricultural biotechnology guide</div><h1>{title}</h1><p class="guide-summary">{description}</p><div class="guide-body">{body}</div><p><a href="../../#directory">Industry directory</a> · <a href="../../#global">Global approvals</a> · <a href="../../#consumer">Food tools</a></p></main><footer class="footer"><div class="wrap"><p>4GMO.com · Independent information. This educational content is not legal, medical, financial or regulatory advice. Verify important details with the primary sources.</p><a href="../../">Return to 4GMO.com</a></div></footer></body></html>'''
+              (folder / "index.html").write_text(document, encoding="utf-8")
+              urls.append(canonical)
+              return f'<article class="guide-card" id="guide-{slug}"><h3>{title}</h3><p class="guide-summary">{description}</p><a href="./guides/{slug}/" class="btn outline">Read the guide →</a></article>'
+          page,count = guide.subn(publish_guide, page)
+          if count == 0:
+              raise RuntimeError("Guide content not found in index.html. Use the complete 4GMO HTML file.")
+          root_file.write_text(page, encoding="utf-8")
+          (output / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"\n".join("<url><loc>"+html.escape(u)+"</loc></url>" for u in urls)+"\n</urlset>\n", encoding="utf-8")
+          (output / "robots.txt").write_text("User-agent: *\nAllow: /\nSitemap: https://4gmo.com/sitemap.xml\n", encoding="utf-8")
+          (output / ".nojekyll").touch()
+          print("Generated",count,"standalone guide pages, sitemap and robots.txt.")
+          
+          now = dt.datetime.now(dt.timezone.utc)
+          maxage = dt.timedelta(days=14)
+          topics = {
+              "all": ['("genetically modified crops" OR "agricultural biotechnology" OR "GMO crops") when:14d'],
+              "industry": ['("agricultural biotechnology" OR "GM seeds" OR "crop biotechnology") (industry OR company OR partnership OR launch) when:14d','("seed technology" OR "crop genetics" OR "genetically modified seeds") when:14d'],
+              "science": ['("gene editing" OR CRISPR OR "genetic engineering") (crops OR agriculture OR plants) when:14d','("GM crops" OR "biotech crops") (research OR study OR science) when:14d'],
+              "policy": ['(GMO OR "genetically modified crops" OR "gene edited crops") (approval OR regulation OR legislation OR labeling OR trade) when:14d','(GMO OR "GM crop") (import OR export OR biosafety) when:14d'],
+              "markets": ['("agricultural biotechnology" OR "genetically modified seeds" OR "GM crops") (market OR sales OR trade OR forecast) when:14d','("biotech seeds" OR "agricultural biotechnology") (industry OR investment OR market) when:14d'],
+              "food": ['("genetically modified food" OR "bioengineered food" OR "GMO food" OR "GM crops") when:14d','("GMO crops" OR "GM food" OR "gene edited food") (corn OR soybeans OR food OR crops) when:14d'],
+          }
+          # News searches use two distinct queries per subject. Google News is an external
+          # feed provider; publishers are attributed and only headlines are stored.
+          def news_url(query,region="US"):
+              return "https://news.google.com/rss/search?"+urllib.parse.urlencode({"q":query,"hl":"en-"+region,"gl":region,"ceid":region+":en"})
+          def read_feed(url):
+              req=urllib.request.Request(url,headers={"User-Agent":"4GMO.com public feed reader (https://4gmo.com/)","Accept":"application/rss+xml, application/atom+xml, text/xml, */*;q=0.1"})
+              with urllib.request.urlopen(req,timeout=15) as response:
+                  body=response.read(4*1024*1024+1)
+              if len(body)>4*1024*1024: raise ValueError("RSS response too large")
+              # Standard-library XML only; do not accept DTDs or entity definitions.
+              if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper(): raise ValueError("Unexpected DTD")
+              return body
+          def clean(s):
+              return re.sub(r"\s+"," ",html.unescape(re.sub(r"<[^>]+>","",s or ""))).strip()
+          def field(node,*names):
+              for child in node:
+                  if child.tag.rsplit("}",1)[-1] in names:
+                      value="".join(child.itertext()).strip()
+                      if value:return value
+              return ""
+          def parse_date(s):
+              try: d=email.utils.parsedate_to_datetime(s)
+              except Exception:
+                  try: d=dt.datetime.fromisoformat(s.replace("Z","+00:00"))
+                  except Exception:return None
+              if d is None:return None
+              if d.tzinfo is None:d=d.replace(tzinfo=dt.timezone.utc)
+              return d.astimezone(dt.timezone.utc)
+          def parse_feed(body,provider="Google News"):
+              root=ET.fromstring(body)
+              if root.tag.rsplit("}",1)[-1].lower() not in ("rss","feed","rdf"):raise ValueError("Not an RSS or Atom feed")
+              rows=[]
+              for node in root.iter():
+                  if node.tag.rsplit("}",1)[-1] not in ("item","entry"):continue
+                  title=clean(field(node,"title"))
+                  source=clean(field(node,"source")) or provider
+                  if title.endswith(" - "+source):title=title[:-len(source)-3].strip()
+                  url=""
+                  for c in node:
+                      if c.tag.rsplit("}",1)[-1]=="link" and c.get("rel","alternate")=="alternate":
+                          url=c.get("href") or "".join(c.itertext()).strip()
+                          if url:break
+                  d=parse_date(field(node,"pubDate","published","updated","date"))
+                  try:
+                      link=urllib.parse.urlsplit(url)
+                      ok=link.scheme in ("http","https") and bool(link.netloc)
+                  except ValueError:ok=False
+                  if not title or not ok or not d or d<now-maxage or d>now+dt.timedelta(hours=2):continue
+                  rows.append({"title":title[:360],"source":source[:150],"date":d.isoformat(),"url":url})
+              return rows
+          def dedupe(items):
+              results=[];seen=set();seen_urls=set()
+              for row in sorted(items,key=lambda x:x["date"],reverse=True):
+                  key=re.sub(r"[^\w]+"," ",row["title"].casefold()).strip()
+                  if key in seen or row["url"] in seen_urls:continue
+                  seen.add(key);seen_urls.add(row["url"]);results.append(row)
+              return results[:60]
+          def collect_one(job):
+              category,url,provider=job
+              try:
+                  return category,parse_feed(read_feed(url),provider),True
+              except Exception as error:
+                  print("Feed unavailable:",category,type(error).__name__,str(error)[:140])
+                  return category,[],False
+          jobs=[]
+          for category,queries in topics.items():
+              for i,q in enumerate(queries):
+                  jobs.append((category,news_url(q,"GB" if i%2 else "US"),"Google News"))
+          # Worldwide English-language editions; additional search as a fallback source.
+          jobs.append(("all",news_url(topics["all"][0],"GB"),"Google News"))
+          jobs.append(("all","https://www.isaaa.org/rss/cropbiotechupdate/","ISAAA Biotech Updates"))
+          data={c:[] for c in topics}
+          ok=0;failed=0
+          with cf.ThreadPoolExecutor(max_workers=8) as executor:
+              for category,rows,success in executor.map(collect_one,jobs):
+                  if success:ok+=1
+                  else:failed+=1
+                  data[category].extend(rows)
+          # All news combines each categorized query; each tab retains the specific results.
+          data["all"].extend(row for category in topics if category!="all" for row in data[category])
+          data={category:dedupe(rows) for category,rows in data.items()}
+          result={"generated":now.isoformat(),"successfulFeeds":ok,"failedFeeds":failed,"categories":data}
+          (output/"news.json").write_text(json.dumps(result,ensure_ascii=False,separators=(",",":")),encoding="utf-8")
+          print("News sources successful:",ok,"unavailable:",failed,"Headlines:",{k:len(v) for k,v in data.items()})
+          # An unavailable news provider must never prevent the independent static site from deploying.
+          PYCODE
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/4gmo-site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish site
+        id: deployment
+        uses: actions/deploy-pages@v4
